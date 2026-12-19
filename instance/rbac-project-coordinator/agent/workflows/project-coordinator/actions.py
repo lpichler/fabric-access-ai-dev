@@ -153,6 +153,12 @@ from resolver_incremental import (
     incremental_resolver_plan_context,
 )
 
+from triage import (
+    run_ticket_triage,
+    triage_planned,
+    triage_tickets,
+)
+
 STATES = COORD_STATES
 UNCLARIFIED_LABEL = "dev-bot-unclarified"
 IMPLEMENTATION_HANDOFF_STATE = Path("data/coordinator-handoffs")
@@ -3662,133 +3668,6 @@ def resolve_decision(request: dict, config: tuple[str, str, str]) -> dict:
         "handoff_result": handoff_result,
         "message": "Human decision recorded; pending actions are returned for their required application track.",
     }
-
-
-def triage_tickets(request: dict, config: tuple[str, str, str]) -> dict:
-    """Collect live Jira inputs for an explicitly requested child-ticket triage."""
-    control = checked_control(request["control_key"], config)
-    comment_id = str(request.get("request_comment_id") or "")
-    if not re.fullmatch(r"[1-9]\d*", comment_id):
-        raise ValueError("A valid request_comment_id is required")
-    command = request_comment(
-        control, comment_id, TRIAGE_SELECTOR_RE, requirement="an explicit /coord triage request",
-    )
-    selection = TRIAGE_SELECTOR_RE.fullmatch(coordinator_request_line(comment_body(command)))
-    selector, requested_agent = selection.groups()
-    parent = parent_key(control)
-    siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
-    children = implementation_children(siblings, control, config[1], config[0])
-    by_key = {key_of(child): child for child in children}
-    if selector.casefold() == "all":
-        selected = sorted(by_key)
-    else:
-        selected = list(dict.fromkeys(key.strip().upper() for key in selector.split(",")))
-        outside = sorted(set(selected) - by_key.keys())
-        if outside:
-            raise ValueError(f"Triage selection is outside the control ticket's scope: {', '.join(outside)}")
-    catalog = bot_registry()
-    options = step_options(catalog)
-    settings, _ = effective_step_settings(control, options)
-    (selected_agent,) = options["triage"][settings["triage"]]
-    agent = (requested_agent or selected_agent).lower()
-    result = run_ticket_triage(control, config, catalog, children, selected, agent, comment_id)
-    return {**result, "request_comment_id": comment_id}
-
-
-def triage_planned(request: dict, config: tuple[str, str, str]) -> dict:
-    """Prepare or queue advisory triage once per current plan, mode, and agent."""
-    control = checked_control(request["control_key"], config)
-    control_key = key_of(control)
-    catalog = bot_registry()
-    options = step_options(catalog)
-    settings, _ = effective_step_settings(control, options)
-    mode = settings["triage-mode"]
-    if mode == "false" or is_complete(control):
-        return {"status": "skipped", "reason": "triage_disabled_or_closed"}
-    (agent,) = options["triage"][settings["triage"]]
-    children, assessment = fresh_assessment(control, config)
-    plan = assessment["planner_plan"]
-    history = comments(control)
-    latest_request = next((str(item.get("id") or "") for item in reversed(history)
-                           if planner_focus(item) is not None), None)
-    if not plan["current"] or (latest_request and not any(
-        str(item.get("id") or "") == plan["comment_id"] and planner_receipt(item) == latest_request
-        for item in history
-    )):
-        return {"status": "skipped", "reason": "no_current_plan"}
-    action_id = f"auto-triage-{plan['comment_id']}-{mode}-{agent}"
-    if any(is_own_comment(item) and f"Coordinator action: {action_id}" in comment_body(item).splitlines()
-           for item in history):
-        return {"status": "skipped", "reason": "triage_already_reported"}
-    excluded = set(plan.get("excluded_ticket_keys", []))
-    excluded.update(plan.get("deferred_placement_keys", []))
-    excluded.update(ticket["id"] for ticket in plan["tickets"] if ticket.get("action") == "remove_from_epic")
-    unclear = plan_question_ticket_keys(plan)
-    selected = sorted(
-        key_of(child) for child in children
-        if key_of(child) not in excluded and not is_complete(child)
-        and (mode == "always" or key_of(child) in unclear or NEEDS_INFO_LABEL in labels(child))
-    )
-    if not selected:
-        return {"status": "skipped", "reason": "no_matching_tickets"}
-    result = run_ticket_triage(control, config, catalog, children, selected, agent, action_id, plan=plan)
-    return {**result, "status": "ready", "action_id": action_id, "mode": mode}
-
-
-def run_ticket_triage(
-    control: dict, config: tuple[str, str, str], catalog: dict, children: list[dict],
-    selected: list[str], agent: str, request_id: str, *, plan: dict | None = None,
-) -> dict:
-    by_key = {key_of(child): child for child in children}
-    result = {"control_key": key_of(control), "agent": agent}
-    if agent == DEFAULT_AGENTS["triage"]:
-        parent = parent_key(control)
-        snapshot = planner_ticket_snapshot([by_key[key] for key in selected], config[1])
-        return {
-            **result,
-            "parent": planner_ticket_snapshot([get_issue(parent)], config[1])[parent],
-            "tickets": [
-                {"key": key, **snapshot[key], "status": status_name(by_key[key]), "labels": labels(by_key[key])}
-                for key in selected
-            ],
-        }
-
-    comment_route(catalog, "triage", agent)
-    project_repos = set(load_project_repos())
-    allowed = project_repos if placement.enabled() else coordinator_repositories() & project_repos
-    control_repos = set() if placement.enabled() else {label[5:] for label in labels(control) if is_plan_repo_label(label)}
-    if plan is None:
-        plan = current_planner_plan(control, children, config[1], project_repos)
-    assignments = plan.get("assignments", {}) if plan["current"] else {}
-    queued = []
-    skipped = []
-    for key in selected:
-        try:
-            live_child = checked_child(control, key, config[0], team_field=config[1])
-        except ValueError as error:
-            skipped.append({"key": key, "reason": str(error)})
-            continue
-        repos = {label[5:] for label in labels(live_child) if is_plan_repo_label(label)}
-        if not repos and not placement.enabled():
-            planned_repo = (assignments.get(key) or {}).get("repository")
-            repos = {planned_repo} if planned_repo else control_repos
-        if len(repos) != 1 or not repos <= allowed or (control_repos and not repos <= control_repos):
-            skipped.append({"key": key, "reason": "A single allowed repository is required"})
-            continue
-        try:
-            trigger, repo_labels = comment_route(catalog, "triage", agent, next(iter(repos)))
-        except ValueError as error:
-            skipped.append({"key": key, "reason": str(error)})
-            continue
-        try:
-            triggered = dispatch_jira_comment(
-                key, trigger, repo_labels, triage_request=f"{key_of(control)}#{request_id}",
-            )
-        except (OSError, RuntimeError, ValueError) as error:
-            skipped.append({"key": key, "reason": str(error)})
-        else:
-            queued.append({"key": key, "triggered": triggered})
-    return {**result, "queued": queued, "skipped": skipped}
 
 
 def setup_proposal(
