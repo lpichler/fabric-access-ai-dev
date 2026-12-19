@@ -208,7 +208,6 @@ STATUS_RE = re.compile(r"/coord[ \t]+status", re.IGNORECASE)
 CONTINUE_PLAN_RE = re.compile(r"/coord[ \t]+plan[ \t]+continue", re.IGNORECASE)
 ASK_RE = re.compile(r"/coord[ \t]+ask[ \t]+.+", re.IGNORECASE)
 LIST_RE = re.compile(r"/coord[ \t]+(tickets|agents)", re.IGNORECASE)
-RESOLVE_KEYWORD_RE = re.compile(r"/coord[ \t]+resolve(?:[ \t]+[A-Z][A-Z0-9_]*-[1-9][0-9]*[ \t]+all)?", re.IGNORECASE)
 COMPLETE_RE = re.compile(r"/coord[ \t]+complete(?:[ \t]+project)?", re.IGNORECASE)
 COMMAND_HELP_FOOTER = """---
 **Commands**
